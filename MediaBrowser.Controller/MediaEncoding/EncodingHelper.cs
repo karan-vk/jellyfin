@@ -343,11 +343,72 @@ namespace MediaBrowser.Controller.MediaEncoding
             // Let transpose_vt optional for the time being.
         }
 
+        /// <summary>
+        /// Determines whether the HDR characteristics of the source can be carried through a
+        /// re-encode instead of being tone mapped down to SDR. When this holds, no tone mapping
+        /// filter is inserted, the pipeline stays 10-bit end to end, and the output keeps the
+        /// BT.2020 primaries and PQ or HLG transfer of the source.
+        /// </summary>
+        /// <param name="state">Encoding state.</param>
+        /// <param name="options">Encoding options.</param>
+        /// <returns><c>true</c> if the transcode should stay HDR.</returns>
+        private bool IsHdrPassthroughAvailable(EncodingJobInfo state, EncodingOptions options)
+        {
+            if (!options.EnableHdrPassthrough
+                || state.VideoStream is null
+                || state.VideoStream.VideoRange != VideoRange.HDR
+                || GetVideoColorBitDepth(state) < 10)
+            {
+                return false;
+            }
+
+            // Only static HDR survives a re-encode. Dolby Vision carries its dynamic data in an
+            // RPU that none of these encoders can rewrite, so a profile without an HDR10 or HLG
+            // base layer would decode to invalid colours once that RPU is dropped. HDR10+ and
+            // DoVi profiles that do have such a base layer degrade to static HDR10 instead.
+            var rangeType = state.VideoStream.VideoRangeType;
+            var isHlgSource = rangeType is VideoRangeType.HLG or VideoRangeType.DOVIWithHLG;
+            var hasStaticHdrBase = isHlgSource
+                                   || rangeType is VideoRangeType.HDR10 or VideoRangeType.HDR10Plus
+                                   || IsDoviWithHdr10Bl(state.VideoStream);
+            if (!hasStaticHdrBase)
+            {
+                return false;
+            }
+
+            // An 8-bit codec cannot hold HDR10, and H.264 High 10 has no practical client support.
+            var outputCodec = state.ActualOutputVideoCodec ?? string.Empty;
+            if (!outputCodec.Contains("hevc", StringComparison.OrdinalIgnoreCase)
+                && !outputCodec.Contains("h265", StringComparison.OrdinalIgnoreCase)
+                && !outputCodec.Contains("av1", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Never hand HDR to a client that has not asked for it. An undeclared range means the
+            // client's capabilities are unknown, which is not the same as HDR being safe to send.
+            var requiredRange = isHlgSource ? VideoRangeType.HLG : VideoRangeType.HDR10;
+            if (!state.GetRequestedRangeTypes(outputCodec)
+                    .Contains(requiredRange.ToString(), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Restricted to the chains whose pixel format plumbing carries 10-bit end to end.
+            // Everything else keeps tone mapping, which is correct but lossy. The VAAPI dispatch
+            // in GetVaapiVidFilterChain only reaches the Intel iHD chain or the software chain
+            // when the device is iHD, and both of those handle passthrough.
+            return options.HardwareAccelerationType == HardwareAccelerationType.none
+                   || (options.HardwareAccelerationType == HardwareAccelerationType.vaapi
+                       && _mediaEncoder.IsVaapiDeviceInteliHD);
+        }
+
         private bool IsSwTonemapAvailable(EncodingJobInfo state, EncodingOptions options)
         {
             if (state.VideoStream is null
                 || GetVideoColorBitDepth(state) < 10
-                || !_mediaEncoder.SupportsFilter("tonemapx"))
+                || !_mediaEncoder.SupportsFilter("tonemapx")
+                || IsHdrPassthroughAvailable(state, options))
             {
                 return false;
             }
@@ -359,7 +420,8 @@ namespace MediaBrowser.Controller.MediaEncoding
         {
             if (state.VideoStream is null
                 || !options.EnableTonemapping
-                || GetVideoColorBitDepth(state) < 10)
+                || GetVideoColorBitDepth(state) < 10
+                || IsHdrPassthroughAvailable(state, options))
             {
                 return false;
             }
@@ -399,6 +461,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             // libplacebo has partial Dolby Vision to SDR tonemapping support.
             return options.EnableTonemapping
+                   && !IsHdrPassthroughAvailable(state, options)
                    && state.VideoStream.VideoRange == VideoRange.HDR
                    && GetVideoColorBitDepth(state) == 10;
         }
@@ -407,7 +470,8 @@ namespace MediaBrowser.Controller.MediaEncoding
         {
             if (state.VideoStream is null
                 || !options.EnableVppTonemapping
-                || GetVideoColorBitDepth(state) < 10)
+                || GetVideoColorBitDepth(state) < 10
+                || IsHdrPassthroughAvailable(state, options))
             {
                 return false;
             }
@@ -431,7 +495,8 @@ namespace MediaBrowser.Controller.MediaEncoding
         {
             if (state.VideoStream is null
                 || !options.EnableVideoToolboxTonemapping
-                || GetVideoColorBitDepth(state) < 10)
+                || GetVideoColorBitDepth(state) < 10
+                || IsHdrPassthroughAvailable(state, options))
             {
                 return false;
             }
@@ -2204,11 +2269,23 @@ namespace MediaBrowser.Controller.MediaEncoding
                 profile = string.Empty;
             }
 
-            // We only transcode to HEVC 8-bit for now, force Main Profile.
-            if (profile.Contains("main10", StringComparison.OrdinalIgnoreCase)
-                || profile.Contains("mainstill", StringComparison.OrdinalIgnoreCase))
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, encodingOptions);
+
+            // HEVC is transcoded as 8-bit Main, except when HDR is being preserved: HDR10 needs
+            // ten bits per component, which on HEVC means Main 10.
+            if (profile.Contains("mainstill", StringComparison.OrdinalIgnoreCase)
+                || (profile.Contains("main10", StringComparison.OrdinalIgnoreCase) && !doHdrPassthrough))
             {
                 profile = "main";
+            }
+            else if (doHdrPassthrough
+                     && string.Equals("hevc", targetVideoCodec, StringComparison.OrdinalIgnoreCase)
+                     && profile.Contains("main", StringComparison.OrdinalIgnoreCase)
+                     && !profile.Contains("main10", StringComparison.OrdinalIgnoreCase))
+            {
+                // Main cannot describe the 10-bit frames the passthrough pipeline hands over,
+                // and the encoder would refuse the combination.
+                profile = "main10";
             }
 
             // Extended Profile is not supported by any known h264 encoders, force Main Profile.
@@ -3870,6 +3947,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             var doDeintH2645 = IsDeinterlaceAvailable(state);
             var doToneMap = IsSwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
             var requireDoviReshaping = doToneMap && state.VideoStream.VideoRangeType == VideoRangeType.DOVI;
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
@@ -3884,7 +3962,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doToneMap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doToneMap));
 
             // INPUT sw surface(memory/copy-back from vram)
             // sw deint
@@ -3903,6 +3981,13 @@ namespace MediaBrowser.Controller.MediaEncoding
             else if (isV4l2Encoder)
             {
                 outFormat = "yuv420p";
+            }
+
+            // HDR needs 10 bits to survive the encode; every format picked above is 8-bit and
+            // would quantise it away. V4L2 M2M is left alone, those encoders are 8-bit only.
+            if (doHdrPassthrough && !isV4l2Encoder)
+            {
+                outFormat = isVaapiEncoder ? "p010le" : "yuv420p10le";
             }
 
             // sw scale
@@ -4042,7 +4127,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doCuTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doCuTonemap));
 
             if (isSwDecoder)
             {
@@ -4252,7 +4337,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doOclTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doOclTonemap));
 
             if (isSwDecoder)
             {
@@ -4499,7 +4584,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doTonemap));
 
             if (isSwDecoder)
             {
@@ -4634,7 +4719,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 // force bt709 just in case vpp tonemap is not triggered or using MSDK instead of VPL.
                 if (doVppTonemap)
                 {
-                    mainFilters.Add(GetOverwriteColorPropertiesParam(state, false));
+                    mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, false));
                 }
             }
 
@@ -4791,7 +4876,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doTonemap));
 
             if (isSwDecoder)
             {
@@ -5099,6 +5184,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var doVaVppTonemap = isVaapiDecoder && IsIntelVppTonemapAvailable(state, options);
             var doOclTonemap = !doVaVppTonemap && IsHwTonemapAvailable(state, options);
             var doTonemap = doVaVppTonemap || doOclTonemap;
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
             var doDeintH2645 = IsDeinterlaceAvailable(state);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
@@ -5120,7 +5206,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doTonemap));
 
             if (isSwDecoder)
             {
@@ -5133,6 +5219,12 @@ namespace MediaBrowser.Controller.MediaEncoding
                 }
 
                 var outFormat = doOclTonemap ? "yuv420p10le" : "nv12";
+                if (doHdrPassthrough)
+                {
+                    // Stay 10-bit into the encoder, or into hwupload_vaapi further down.
+                    outFormat = isVaapiEncoder ? "p010le" : "yuv420p10le";
+                }
+
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 if (isMjpegEncoder && !doOclTonemap)
                 {
@@ -5170,7 +5262,10 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add($"transpose_vaapi=dir={transposeDir}");
                 }
 
-                var outFormat = doTonemap ? (isRext ? "p010" : string.Empty) : "nv12";
+                // Passthrough keeps the surface at 10-bit so the encoder can pick a 10-bit profile.
+                var outFormat = doTonemap
+                    ? (isRext ? "p010" : string.Empty)
+                    : (doHdrPassthrough ? "p010" : "nv12");
                 var hwScaleFilter = GetHwScaleFilter("scale", "vaapi", outFormat, false, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
 
                 if (!string.IsNullOrEmpty(hwScaleFilter) && isMjpegEncoder)
@@ -5224,10 +5319,10 @@ namespace MediaBrowser.Controller.MediaEncoding
             {
                 memoryOutput = true;
 
-                // OUTPUT nv12 surface(memory)
+                // OUTPUT nv12/p010le surface(memory)
                 // prefer hwmap to hwdownload on opencl/vaapi.
                 mainFilters.Add(isHwmapNotUsable ? "hwdownload" : "hwmap=mode=read");
-                mainFilters.Add("format=nv12");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
             }
 
             // OUTPUT nv12 surface(memory)
@@ -5351,7 +5446,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doVkTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doVkTonemap));
 
             if (isSwDecoder)
             {
@@ -5584,7 +5679,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doOclTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doOclTonemap));
 
             var outFormat = string.Empty;
             if (isSwDecoder)
@@ -6021,7 +6116,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doOclTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, options, doOclTonemap));
 
             if (isSwDecoder)
             {
@@ -6343,9 +6438,12 @@ namespace MediaBrowser.Controller.MediaEncoding
             return string.Empty;
         }
 
-        public string GetOverwriteColorPropertiesParam(EncodingJobInfo state, bool isTonemapAvailable)
+        public string GetOverwriteColorPropertiesParam(EncodingJobInfo state, EncodingOptions options, bool isTonemapAvailable)
         {
-            if (isTonemapAvailable)
+            // Tone mapping needs the source tagged as HDR so the filter knows what it is
+            // converting from. Passthrough needs the same tags for the opposite reason: they are
+            // what the encoder writes into the output, so they have to describe the real picture.
+            if (isTonemapAvailable || IsHdrPassthroughAvailable(state, options))
             {
                 return GetInputHdrParam(state.VideoStream?.ColorTransfer);
             }
