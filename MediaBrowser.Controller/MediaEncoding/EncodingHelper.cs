@@ -394,13 +394,42 @@ namespace MediaBrowser.Controller.MediaEncoding
                 return false;
             }
 
-            // Restricted to the chains whose pixel format plumbing carries 10-bit end to end.
-            // Everything else keeps tone mapping, which is correct but lossy. The VAAPI dispatch
-            // in GetVaapiVidFilterChain only reaches the Intel iHD chain or the software chain
-            // when the device is iHD, and both of those handle passthrough.
-            return options.HardwareAccelerationType == HardwareAccelerationType.none
-                   || (options.HardwareAccelerationType == HardwareAccelerationType.vaapi
-                       && _mediaEncoder.IsVaapiDeviceInteliHD);
+            // Every filter chain carries 10-bit end to end, so what is left to establish is
+            // whether this machine actually has an encoder that can emit it. Probing by name
+            // keeps the answer honest on hardware that cannot encode 10-bit, and means a new
+            // accelerator only has to be named below rather than special cased throughout.
+            var hdrEncoder = GetHdrPassthroughEncoder(state, options);
+
+            return !string.IsNullOrEmpty(hdrEncoder) && _mediaEncoder.SupportsEncoder(hdrEncoder);
+        }
+
+        /// <summary>
+        /// Names the encoder that would carry an HDR passthrough for the current output codec and
+        /// accelerator, or an empty string when the combination cannot produce 10-bit at all.
+        /// </summary>
+        /// <param name="state">Encoding state.</param>
+        /// <param name="options">Encoding options.</param>
+        /// <returns>The encoder name, or an empty string.</returns>
+        private static string GetHdrPassthroughEncoder(EncodingJobInfo state, EncodingOptions options)
+        {
+            var isAv1 = (state.ActualOutputVideoCodec ?? string.Empty)
+                .Contains("av1", StringComparison.OrdinalIgnoreCase);
+
+            return options.HardwareAccelerationType switch
+            {
+                HardwareAccelerationType.none => isAv1 ? "libsvtav1" : "libx265",
+                HardwareAccelerationType.nvenc => isAv1 ? "av1_nvenc" : "hevc_nvenc",
+                HardwareAccelerationType.qsv => isAv1 ? "av1_qsv" : "hevc_qsv",
+                HardwareAccelerationType.vaapi => isAv1 ? "av1_vaapi" : "hevc_vaapi",
+                HardwareAccelerationType.amf => isAv1 ? "av1_amf" : "hevc_amf",
+
+                // Neither of these has a 10-bit AV1 encoder to fall back on.
+                HardwareAccelerationType.rkmpp => isAv1 ? string.Empty : "hevc_rkmpp",
+                HardwareAccelerationType.videotoolbox => isAv1 ? string.Empty : "hevc_videotoolbox",
+
+                // V4L2 M2M is 8-bit only.
+                _ => string.Empty,
+            };
         }
 
         private bool IsSwTonemapAvailable(EncodingJobInfo state, EncodingOptions options)
@@ -4107,6 +4136,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var doubleRateDeint = options.DeinterlaceDoubleRate && (state.VideoStream?.ReferenceFrameRate ?? 60) <= 30;
             var doDeintH2645 = IsDeinterlaceAvailable(state);
             var doCuTonemap = IsHwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
             var hasTextSubs = hasSubs && state.SubtitleStream.IsTextSubtitleStream;
@@ -4139,7 +4169,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                var outFormat = doCuTonemap ? "p010le" : "yuv420p";
+                var outFormat = doCuTonemap || doHdrPassthrough ? "p010le" : "yuv420p";
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 // sw scale
                 mainFilters.Add(swScaleFilter);
@@ -4169,7 +4199,11 @@ namespace MediaBrowser.Controller.MediaEncoding
                 }
 
                 var isRext = IsVideoStreamHevcRext(state);
-                var outFormat = doCuTonemap ? (isRext ? "p010" : string.Empty) : "yuv420p";
+
+                // Passthrough keeps the CUDA surface at 10-bit for the encoder.
+                var outFormat = doCuTonemap
+                    ? (isRext ? "p010" : string.Empty)
+                    : (doHdrPassthrough ? "p010" : "yuv420p");
                 var hwScaleFilter = GetHwScaleFilter("scale", "cuda", outFormat, false, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
                 // hw scale
                 mainFilters.Add(hwScaleFilter);
@@ -4188,9 +4222,9 @@ namespace MediaBrowser.Controller.MediaEncoding
             {
                 memoryOutput = true;
 
-                // OUTPUT yuv420p surface(memory)
+                // OUTPUT yuv420p/p010le surface(memory)
                 mainFilters.Add("hwdownload");
-                mainFilters.Add("format=yuv420p");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=yuv420p");
             }
 
             // OUTPUT yuv420p surface(memory)
@@ -4316,6 +4350,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             var doDeintH2645 = IsDeinterlaceAvailable(state);
             var doOclTonemap = IsHwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
             var hasTextSubs = hasSubs && state.SubtitleStream.IsTextSubtitleStream;
@@ -4349,7 +4384,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                var outFormat = doOclTonemap ? "yuv420p10le" : "yuv420p";
+                var outFormat = doOclTonemap ? "yuv420p10le" : (doHdrPassthrough ? "p010le" : "yuv420p");
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 // sw scale
                 mainFilters.Add(swScaleFilter);
@@ -4385,7 +4420,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add($"transpose_opencl=dir={transposeDir}");
                 }
 
-                var outFormat = doOclTonemap ? string.Empty : "nv12";
+                var outFormat = doOclTonemap ? string.Empty : (doHdrPassthrough ? "p010" : "nv12");
                 var hwScaleFilter = GetHwScaleFilter("scale", "opencl", outFormat, false, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
                 // hw scale
                 mainFilters.Add(hwScaleFilter);
@@ -4408,7 +4443,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 // prefer hwmap to hwdownload on opencl.
                 var hwTransferFilter = hasGraphicalSubs ? "hwdownload" : "hwmap=mode=read";
                 mainFilters.Add(hwTransferFilter);
-                mainFilters.Add("format=nv12");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
             }
 
             // OUTPUT yuv420p surface
@@ -4564,6 +4599,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var doVppTonemap = IsIntelVppTonemapAvailable(state, options);
             var doOclTonemap = !doVppTonemap && IsHwTonemapAvailable(state, options);
             var doTonemap = doVppTonemap || doOclTonemap;
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
             var hasTextSubs = hasSubs && state.SubtitleStream.IsTextSubtitleStream;
@@ -4596,7 +4632,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                var outFormat = doOclTonemap ? "yuv420p10le" : (hasGraphicalSubs ? "yuv420p" : "nv12");
+                var outFormat = doOclTonemap ? "yuv420p10le" : (doHdrPassthrough ? "p010le" : (hasGraphicalSubs ? "yuv420p" : "nv12"));
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 if (isMjpegEncoder && !doOclTonemap)
                 {
@@ -4661,7 +4697,9 @@ namespace MediaBrowser.Controller.MediaEncoding
                     }
                 }
 
-                var outFormat = doOclTonemap ? ((doVppTranspose || isRext) ? "p010" : string.Empty) : "nv12";
+                var outFormat = doOclTonemap
+                    ? ((doVppTranspose || isRext) ? "p010" : string.Empty)
+                    : (doHdrPassthrough ? "p010" : "nv12");
                 outFormat = twoPassVppTonemap ? "p010" : outFormat;
 
                 var swapOutputWandH = doVppTranspose && swapWAndH;
@@ -4747,7 +4785,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 // prefer hwmap to hwdownload on opencl.
                 // qsv hwmap is not fully implemented for the time being.
                 mainFilters.Add(isHwmapUsable ? "hwmap=mode=read" : "hwdownload");
-                mainFilters.Add("format=nv12");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
             }
 
             // OUTPUT nv12 surface(memory)
@@ -4855,6 +4893,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var doVaVppTonemap = IsIntelVppTonemapAvailable(state, options);
             var doOclTonemap = !doVaVppTonemap && IsHwTonemapAvailable(state, options);
             var doTonemap = doVaVppTonemap || doOclTonemap;
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
             var doDeintH2645 = IsDeinterlaceAvailable(state);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
@@ -4888,7 +4927,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                var outFormat = doOclTonemap ? "yuv420p10le" : (hasGraphicalSubs ? "yuv420p" : "nv12");
+                var outFormat = doOclTonemap ? "yuv420p10le" : (doHdrPassthrough ? "p010le" : (hasGraphicalSubs ? "yuv420p" : "nv12"));
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 if (isMjpegEncoder && !doOclTonemap)
                 {
@@ -4931,7 +4970,9 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add($"transpose_vaapi=dir={transposeDir}");
                 }
 
-                var outFormat = doTonemap ? (((isQsvDecoder && doVppTranspose) || isRext) ? "p010" : string.Empty) : "nv12";
+                var outFormat = doTonemap
+                    ? (((isQsvDecoder && doVppTranspose) || isRext) ? "p010" : string.Empty)
+                    : (doHdrPassthrough ? "p010" : "nv12");
                 var swapOutputWandH = isQsvDecoder && doVppTranspose && swapWAndH;
                 var hwScalePrefix = isQsvDecoder ? "vpp" : "scale";
                 var hwScaleFilter = GetHwScaleFilter(hwScalePrefix, hwFilterSuffix, outFormat, swapOutputWandH, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
@@ -5002,7 +5043,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 // prefer hwmap to hwdownload on opencl/vaapi.
                 // qsv hwmap is not fully implemented for the time being.
                 mainFilters.Add(isHwmapUsable ? "hwmap=mode=read" : "hwdownload");
-                mainFilters.Add("format=nv12");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
             }
 
             // OUTPUT nv12 surface(memory)
@@ -5427,6 +5468,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var isMjpegEncoder = vidEncoder.Contains("mjpeg", StringComparison.OrdinalIgnoreCase);
 
             var doVkTonemap = IsVulkanHwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
             var doDeintH2645 = IsDeinterlaceAvailable(state);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
@@ -5469,7 +5511,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     // sw scale
                     var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                     mainFilters.Add(swScaleFilter);
-                    mainFilters.Add("format=nv12");
+                    mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
                 }
             }
             else if (isVaapiDecoder)
@@ -5573,7 +5615,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 if (isSwEncoder && (doVkTonemap || isVaapiDecoder))
                 {
                     mainFilters.Add("hwdownload");
-                    mainFilters.Add("format=nv12");
+                    mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
                 }
 
                 if (isSwDecoder && isVaapiEncoder && !doVkTonemap)
@@ -5666,6 +5708,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             var doDeintH2645 = IsDeinterlaceAvailable(state);
             var doOclTonemap = IsHwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
             var hasTextSubs = hasSubs && state.SubtitleStream.IsTextSubtitleStream;
@@ -5692,7 +5735,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                outFormat = doOclTonemap ? "yuv420p10le" : "nv12";
+                outFormat = doOclTonemap ? "yuv420p10le" : (doHdrPassthrough ? "p010le" : "nv12");
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 if (isMjpegEncoder && !doOclTonemap)
                 {
@@ -5786,7 +5829,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 // OUTPUT nv12 surface(memory)
                 // prefer hwmap to hwdownload on opencl/vaapi.
                 mainFilters.Add(isHwmapNotUsable ? "hwdownload" : "hwmap");
-                mainFilters.Add("format=nv12");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
             }
 
             // OUTPUT nv12 surface(memory)
@@ -5898,6 +5941,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var doDeintH2645 = IsDeinterlaceAvailable(state);
             var doVtTonemap = IsVideoToolboxTonemapAvailable(state, options);
             var doMetalTonemap = !doVtTonemap && IsHwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
             var usingHwSurface = isVtDecoder && (_mediaEncoder.EncoderVersion >= _minFFmpegWorkingVtHwSurface);
 
             var rotation = state.VideoStream?.Rotation ?? 0;
@@ -6004,7 +6048,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 if (!isVtEncoder)
                 {
                     mainFilters.Add("hwdownload");
-                    mainFilters.Add("format=nv12");
+                    mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
                 }
 
                 return (mainFilters, subFilters, overlayFilters);
@@ -6024,7 +6068,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 if (!isVtEncoder)
                 {
                     mainFilters.Add("hwdownload");
-                    mainFilters.Add("format=nv12");
+                    mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
                 }
             }
 
@@ -6096,6 +6140,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             var doDeintH2645 = IsDeinterlaceAvailable(state);
             var doOclTonemap = IsHwTonemapAvailable(state, options);
+            var doHdrPassthrough = IsHdrPassthroughAvailable(state, options);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
             var hasTextSubs = hasSubs && state.SubtitleStream.IsTextSubtitleStream;
@@ -6128,7 +6173,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                var outFormat = doOclTonemap ? "yuv420p10le" : (hasGraphicalSubs ? "yuv420p" : "nv12");
+                var outFormat = doOclTonemap ? "yuv420p10le" : (doHdrPassthrough ? "p010le" : (hasGraphicalSubs ? "yuv420p" : "nv12"));
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 if (isMjpegEncoder && !doOclTonemap)
                 {
@@ -6159,7 +6204,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
                 var isFullAfbcPipeline = isEncoderSupportAfbc && isDrmInDrmOut && !doOclTonemap;
                 var swapOutputWandH = doRkVppTranspose && swapWAndH;
-                var outFormat = doOclTonemap ? "p010" : "nv12";
+                var outFormat = doOclTonemap || doHdrPassthrough ? "p010" : "nv12";
                 var hwScaleFilter = GetHwScaleFilter("vpp", "rkrga", outFormat, swapOutputWandH, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
                 var doScaling = !string.IsNullOrEmpty(GetHwScaleFilter("vpp", "rkrga", string.Empty, swapOutputWandH, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH));
 
@@ -6227,7 +6272,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
                 // OUTPUT nv12 surface(memory)
                 mainFilters.Add("hwdownload");
-                mainFilters.Add("format=nv12");
+                mainFilters.Add(doHdrPassthrough ? "format=p010le" : "format=nv12");
             }
 
             // OUTPUT nv12 surface(memory)

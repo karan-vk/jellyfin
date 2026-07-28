@@ -156,6 +156,56 @@ public class EncodingHelperHdrPassthroughTests
         Assert.DoesNotContain("yuv420p10le", filters, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Nvenc_PassthroughEnabled_SurvivesTheSoftwareFallback()
+    {
+        // The NVENC dispatch drops to the software chain when the full CUDA pipeline is not
+        // available, which is what the mocked encoder reports. Passthrough has to survive that
+        // fallback rather than quietly reverting to SDR.
+        var options = SwOptions(passthrough: true);
+        options.HardwareAccelerationType = HardwareAccelerationType.nvenc;
+        var filters = CreateHelper().GetVideoProcessingFilterParam(BuildHdr10State(), options, "hevc");
+
+        Assert.DoesNotContain("tonemap", filters, StringComparison.Ordinal);
+        Assert.Contains("color_trc=smpte2084", filters, StringComparison.Ordinal);
+        Assert.Contains("format=yuv420p10le", filters, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Vaapi_PassthroughEnabled_KeepsPqAndTenBit()
+    {
+        var options = SwOptions(passthrough: true);
+        options.HardwareAccelerationType = HardwareAccelerationType.vaapi;
+        var filters = CreateHelper().GetVideoProcessingFilterParam(BuildHdr10State(), options, "hevc");
+
+        Assert.DoesNotContain("tonemap", filters, StringComparison.Ordinal);
+        Assert.Contains("color_trc=smpte2084", filters, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EncoderMissing_StillTonemaps()
+    {
+        // Hardware that has no 10-bit encoder cannot carry HDR, whatever the option says.
+        var options = SwOptions(passthrough: true);
+        options.HardwareAccelerationType = HardwareAccelerationType.vaapi;
+        var filters = CreateHelper(missingEncoder: "hevc_vaapi")
+            .GetVideoProcessingFilterParam(BuildHdr10State(), options, "hevc");
+
+        Assert.Contains("tonemapx", filters, StringComparison.Ordinal);
+        Assert.Contains("t=bt709:m=bt709:p=bt709", filters, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void V4l2m2m_StillTonemaps()
+    {
+        // V4L2 M2M encoders are 8-bit only and have no 10-bit fallback.
+        var options = SwOptions(passthrough: true);
+        options.HardwareAccelerationType = HardwareAccelerationType.v4l2m2m;
+        var filters = CreateHelper().GetVideoProcessingFilterParam(BuildHdr10State(), options, "hevc");
+
+        Assert.Contains("tonemapx", filters, StringComparison.Ordinal);
+    }
+
     private static EncodingOptions SwOptions(bool passthrough)
     {
         return new EncodingOptions
@@ -235,7 +285,7 @@ public class EncodingHelperHdrPassthroughTests
         };
     }
 
-    private static EncodingHelper CreateHelper()
+    private static EncodingHelper CreateHelper(string? missingEncoder = null)
     {
         var appPaths = Mock.Of<IApplicationPaths>();
         var mediaEncoder = new Mock<IMediaEncoder>();
@@ -246,6 +296,10 @@ public class EncodingHelperHdrPassthroughTests
 
         // The software tone mapping path is gated on this filter being present.
         mediaEncoder.Setup(e => e.SupportsFilter(It.IsAny<string>())).Returns(true);
+
+        // Passthrough probes for the encoder that would actually run.
+        mediaEncoder.Setup(e => e.SupportsEncoder(It.IsAny<string>()))
+            .Returns((string enc) => !string.Equals(enc, missingEncoder, StringComparison.Ordinal));
 
         return new EncodingHelper(
             appPaths,
